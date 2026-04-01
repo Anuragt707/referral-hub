@@ -1,0 +1,431 @@
+// ============================================================================
+// Referral Program — Prisma Schema
+// Full database schema for the plug-and-play referral program.
+// All monetary amounts stored in PAISE (integer). ₹150 = 15000 paise.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ──────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum GamificationTier {
+  BRONZE
+  SILVER
+  GOLD
+}
+
+enum ReferralStatus {
+  CLICKED
+  SIGNED_UP
+  ORDERED
+  DELIVERED
+  COMPLETED
+  EXPIRED
+}
+
+enum RewardStatus {
+  PENDING
+  CONFIRMED
+  CREDITED
+  HELD
+  REJECTED
+}
+
+enum TransactionType {
+  CREDIT
+  DEBIT
+}
+
+enum FraudDecision {
+  APPROVED
+  HELD
+  REJECTED
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  DELIVERED
+  FAILED
+  RETRYING
+}
+
+// ─── Users ──────────────────────────────────────────────────────────────────
+
+model User {
+  id            String           @id @default(uuid())
+  email         String           @unique
+  phone         String           @unique
+  passwordHash  String
+  name          String
+  role          UserRole         @default(USER)
+  tier          GamificationTier @default(BRONZE)
+  totalReferrals Int             @default(0)
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  // Relations
+  referralCode     ReferralCode?
+  referralsMade    Referral[]         @relation("Referrer")
+  referredBy       Referral?          @relation("Referee")
+  wallet           Wallet?
+  ledgerAccount    LedgerAccount?
+  deviceFingerprints DeviceFingerprint[]
+  paymentMethods   PaymentMethod[]
+  addresses        Address[]
+  auditLogs        AuditLog[]
+  orders           Order[]
+
+  @@map("users")
+}
+
+// ─── Referral Codes ─────────────────────────────────────────────────────────
+
+model ReferralCode {
+  id        String   @id @default(uuid())
+  code      String   @unique @db.VarChar(8)
+  userId    String   @unique
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  // Relations
+  user      User       @relation(fields: [userId], references: [id])
+  referrals Referral[]
+  events    ReferralEvent[]
+
+  @@index([code])
+  @@map("referral_codes")
+}
+
+// ─── Referrals ──────────────────────────────────────────────────────────────
+
+model Referral {
+  id              String         @id @default(uuid())
+  referralCodeId  String
+  referrerId      String
+  refereeId       String         @unique
+  status          ReferralStatus @default(CLICKED)
+  fraudScore      Int            @default(0)
+  fraudDecision   FraudDecision  @default(APPROVED)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  // Relations
+  referralCode    ReferralCode    @relation(fields: [referralCodeId], references: [id])
+  referrer        User            @relation("Referrer", fields: [referrerId], references: [id])
+  referee         User            @relation("Referee", fields: [refereeId], references: [id])
+  events          ReferralEvent[]
+  rewardTransitions RewardTransition[]
+  fraudCheck      FraudCheck?
+
+  @@index([referrerId])
+  @@index([refereeId])
+  @@map("referrals")
+}
+
+// ─── Referral Events (Immutable Log) ────────────────────────────────────────
+
+model ReferralEvent {
+  id             String   @id @default(uuid())
+  referralCodeId String
+  referralId     String?
+  eventType      String   // clicked, signed_up, ordered, delivered
+  metadata       Json?    // IP, user-agent, etc.
+  ipAddress      String?
+  userAgent      String?
+  createdAt      DateTime @default(now())
+
+  // Relations
+  referralCode   ReferralCode @relation(fields: [referralCodeId], references: [id])
+  referral       Referral?    @relation(fields: [referralId], references: [id])
+
+  @@index([referralCodeId])
+  @@index([eventType])
+  @@map("referral_events")
+}
+
+// ─── Orders ─────────────────────────────────────────────────────────────────
+
+model Order {
+  id            String    @id @default(uuid())
+  userId        String
+  externalOrderId String? @unique  // ID from the e-commerce platform
+  amount        Int                // in paise
+  status        String    @default("placed") // placed, shipped, delivered, returned
+  deliveredAt   DateTime?
+  returnWindowEndsAt DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Relations
+  user          User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@map("orders")
+}
+
+// ─── Wallets ────────────────────────────────────────────────────────────────
+
+model Wallet {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  balance   Int      @default(0) // in paise, kept in sync with ledger
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  user      User @relation(fields: [userId], references: [id])
+
+  @@map("wallets")
+}
+
+// ─── Double-Entry Ledger ────────────────────────────────────────────────────
+
+model LedgerAccount {
+  id          String  @id @default(uuid())
+  userId      String? @unique
+  accountName String  @unique  // e.g., "user_<uuid>_wallet", "company_expense", "pending_pool"
+  accountType String  // ASSET, LIABILITY, EQUITY, REVENUE, EXPENSE
+
+  // Relations
+  user        User?            @relation(fields: [userId], references: [id])
+  postings    JournalPosting[]
+
+  @@map("ledger_accounts")
+}
+
+model JournalEntry {
+  id          String   @id @default(uuid())
+  referenceId String?  // links to referral, order, or reward
+  referenceType String? // "referral", "order", "redemption", "bonus"
+  memo        String
+  idempotencyKey String? @unique // prevent double processing
+  createdAt   DateTime @default(now())
+
+  // Relations
+  postings    JournalPosting[]
+
+  @@index([referenceId])
+  @@map("journal_entries")
+}
+
+model JournalPosting {
+  id              String          @id @default(uuid())
+  journalEntryId  String
+  ledgerAccountId String
+  type            TransactionType // CREDIT or DEBIT
+  amount          Int             // in paise, always positive
+  createdAt       DateTime        @default(now())
+
+  // Relations
+  journalEntry    JournalEntry  @relation(fields: [journalEntryId], references: [id])
+  ledgerAccount   LedgerAccount @relation(fields: [ledgerAccountId], references: [id])
+
+  @@index([ledgerAccountId])
+  @@index([journalEntryId])
+  @@map("journal_postings")
+}
+
+// ─── Reward State Machine ───────────────────────────────────────────────────
+
+model RewardTransition {
+  id          String       @id @default(uuid())
+  referralId  String
+  fromStatus  RewardStatus?
+  toStatus    RewardStatus
+  amount      Int          // in paise
+  rewardType  String       // "referrer_bonus", "referee_bonus", "milestone", "hot_streak", "tier_bonus"
+  reason      String?
+  createdAt   DateTime     @default(now())
+
+  // Relations
+  referral    Referral @relation(fields: [referralId], references: [id])
+
+  @@index([referralId])
+  @@map("reward_transitions")
+}
+
+// ─── Fraud Detection ────────────────────────────────────────────────────────
+
+model FraudCheck {
+  id            String        @id @default(uuid())
+  referralId    String        @unique
+  totalScore    Int           @default(0)
+  decision      FraudDecision @default(APPROVED)
+  scoreBreakdown Json?        // {"device_match": 50, "phone_match": 40, ...}
+  reviewedBy    String?       // admin user id who reviewed
+  reviewedAt    DateTime?
+  reviewNotes   String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  // Relations
+  referral      Referral     @relation(fields: [referralId], references: [id])
+  signals       FraudSignal[]
+
+  @@map("fraud_checks")
+}
+
+model FraudSignal {
+  id           String   @id @default(uuid())
+  fraudCheckId String
+  layer        String   // "device", "phone_email", "payment", "address", "order"
+  signalType   String   // specific check name
+  score        Int      // points contributed
+  details      Json?    // evidence/context
+  createdAt    DateTime @default(now())
+
+  // Relations
+  fraudCheck   FraudCheck @relation(fields: [fraudCheckId], references: [id])
+
+  @@index([fraudCheckId])
+  @@map("fraud_signals")
+}
+
+// ─── Device Fingerprints ────────────────────────────────────────────────────
+
+model DeviceFingerprint {
+  id            String   @id @default(uuid())
+  userId        String
+  fingerprintHash String
+  userAgent     String?
+  screenResolution String?
+  timezone      String?
+  language      String?
+  rawData       Json?
+  createdAt     DateTime @default(now())
+
+  // Relations
+  user          User @relation(fields: [userId], references: [id])
+
+  @@index([fingerprintHash])
+  @@index([userId])
+  @@map("device_fingerprints")
+}
+
+// ─── Payment Methods ────────────────────────────────────────────────────────
+
+model PaymentMethod {
+  id           String   @id @default(uuid())
+  userId       String
+  type         String   // "upi", "card", "netbanking"
+  identifier   String   // UPI ID or last-4 digits of card (hashed for security)
+  createdAt    DateTime @default(now())
+
+  // Relations
+  user         User @relation(fields: [userId], references: [id])
+
+  @@index([identifier])
+  @@index([userId])
+  @@map("payment_methods")
+}
+
+// ─── Addresses ──────────────────────────────────────────────────────────────
+
+model Address {
+  id               String   @id @default(uuid())
+  userId           String
+  addressLine1     String
+  addressLine2     String?
+  city             String
+  state            String
+  pincode          String
+  normalizedHash   String   // normalized + hashed for fast comparison
+  createdAt        DateTime @default(now())
+
+  // Relations
+  user             User @relation(fields: [userId], references: [id])
+
+  @@index([normalizedHash])
+  @@index([userId])
+  @@map("addresses")
+}
+
+// ─── Audit Logs (Immutable) ─────────────────────────────────────────────────
+
+model AuditLog {
+  id              String          @id @default(uuid())
+  userId          String?
+  email           String
+  phone           String
+  referralCode    String?
+  transactionType TransactionType
+  amount          Int             // in paise
+  rewardType      String?         // "referral_bonus", "milestone_bonus", etc.
+  description     String
+  ipAddress       String?
+  metadata        Json?
+  createdAt       DateTime        @default(now())
+
+  // Relations
+  user            User? @relation(fields: [userId], references: [id])
+
+  // No updatedAt — immutable records. No DELETE operations allowed.
+  @@index([userId])
+  @@index([referralCode])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ─── Admin Configuration ────────────────────────────────────────────────────
+
+model AdminConfig {
+  id        String   @id @default(uuid())
+  key       String   @unique
+  value     Json     // flexible JSON value
+  label     String   // human-readable label
+  category  String   // "rewards", "fraud", "gamification", "general"
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+
+  @@index([category])
+  @@map("admin_config")
+}
+
+// ─── Webhook System ─────────────────────────────────────────────────────────
+
+model WebhookEndpoint {
+  id        String   @id @default(uuid())
+  url       String
+  events    String[] // array of event types to subscribe to
+  secret    String   // signing secret for this endpoint
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  deliveries WebhookDelivery[]
+
+  @@map("webhook_endpoints")
+}
+
+model WebhookDelivery {
+  id          String                @id @default(uuid())
+  endpointId  String
+  eventType   String
+  payload     Json
+  status      WebhookDeliveryStatus @default(PENDING)
+  attempts    Int                   @default(0)
+  lastError   String?
+  deliveredAt DateTime?
+  createdAt   DateTime              @default(now())
+
+  // Relations
+  endpoint    WebhookEndpoint @relation(fields: [endpointId], references: [id])
+
+  @@index([endpointId])
+  @@index([eventType])
+  @@index([status])
+  @@map("webhook_deliveries")
+}
